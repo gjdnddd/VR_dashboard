@@ -622,12 +622,12 @@
           </div>
           <div>
             <div style="font-size:12px; color:#f1f5f9; margin-bottom:4px;">제비용 (USD)</div>
-            <input type="number" id="manual_fee" class="manual-input" placeholder="0.00" inputmode="decimal" step="0.01" value="0" oninput="calcManualAmount()">
+            <input type="number" id="manual_fee" class="manual-input" placeholder="0.00" inputmode="decimal" step="0.01" value="0" oninput="markManualFeeDirty()">
           </div>
         </div>
         <div style="margin-bottom:12px;">
           <div style="font-size:12px; color:#f1f5f9; margin-bottom:4px;">체결금액 (USD) <span style="color:#cbd5e1;">— 자동계산, 직접 수정 가능</span></div>
-          <input type="number" id="manual_amount" class="manual-input" placeholder="56.55" inputmode="decimal" step="0.01">
+          <input type="number" id="manual_amount" class="manual-input" placeholder="56.55" inputmode="decimal" step="0.01" oninput="autoManualFee()">
         </div>
         <button onclick="submitManualTrade()" class="btn" style="font-size:14px; padding:12px;">확인 후 저장</button>
       </div>
@@ -713,6 +713,16 @@
       </div>
       <div class="modal-hint">입금/출금 시 금액 입력 후 버튼 클릭 — 시드가 즉시 반영됩니다</div>
       <div class="modal-hint">실제 입출금은 Pool 카드의 💰 입금/출금 버튼을 쓰세요 (수익률 차트 원금 기록에 필요). 여기서는 잘못 입력한 값 교정용.</div>
+    </div>
+
+    <div class="form-group">
+      <label>매수 수수료율 (%)</label>
+      <input type="number" id="edit_feeBuy" inputmode="decimal" step="0.001" min="0">
+    </div>
+    <div class="form-group">
+      <label>매도 수수료율 (%)</label>
+      <input type="number" id="edit_feeSell" inputmode="decimal" step="0.001" min="0">
+      <div class="modal-hint">거래 입력 시 제비용 칸에 체결금액 × 수수료율로 자동 채움. 문자에 제비용이 있으면 그 값 우선.</div>
     </div>
 
     <button class="btn" onclick="saveSettings()">저장</button>
@@ -841,6 +851,8 @@ const KEYS = {
   prevV1:           'vr_prev_v1',         // 직전 사이클 V1 (롤오버 입력값 교정용)
   vHistory:         'vr_v_history',
   cycleSnapshot:    'vr_cycle_snapshot',
+  feeRateBuy:       'vr_fee_rate_buy',    // 매수 수수료율 (% 단위, 0.04 = 0.04%)
+  feeRateSell:      'vr_fee_rate_sell',   // 매도 수수료율 (%)
 };
 
 // 레거시 — 롤오버 대기 스냅샷. 이제 대기 여부는 lastRolloverWeek·사이클 마감 시각으로 계산한다.
@@ -850,7 +862,8 @@ const LEGACY_ROLLOVER_SNAP = 'vr_rollover_snap';
 // 클라우드 동기화 대상 키 (PAT·GistID는 제외 — 기기마다 따로 관리)
 const SYNC_KEYS = ['vr_v1','vr_shares','vr_pool','vr_g','vr_start_week',
                    'vr_unit_qty','vr_seed','vr_trades','vr_cycle_start_pool','vr_last_rollover_week',
-                   'vr_prev_v1','vr_v_history','vr_cycle_snapshot'];
+                   'vr_prev_v1','vr_v_history','vr_cycle_snapshot',
+                   'vr_fee_rate_buy','vr_fee_rate_sell'];
 
 // 동기화 상태 — 이 기기 전용 키 (SYNC_KEYS에 넣지 않음)
 //  _vr_last_synced_ts : 이 기기가 마지막으로 보거나 쓴 클라우드 _lastModified
@@ -861,6 +874,20 @@ const DIRTY_KEY   = '_vr_dirty';
 const save    = (k, v) => localStorage.setItem(k, String(v));
 const load    = (k)    => localStorage.getItem(k);
 const loadNum = (k)    => parseFloat(localStorage.getItem(k)) || 0;
+
+// 수수료율(%) — 저장값이 유한한 0 이상 숫자면 그대로(0은 자동계산 끔), 아니면 기본 0.04
+const DEFAULT_FEE_RATE = 0.04;
+function feeRate(type) {
+  const raw = localStorage.getItem(type === '매도' ? KEYS.feeRateSell : KEYS.feeRateBuy);
+  const v = parseFloat(raw);
+  return (Number.isFinite(v) && v >= 0) ? v : DEFAULT_FEE_RATE;
+}
+// 제비용 자동계산 (USD, 센트 단위 반올림)
+function calcFee(type, amount) {
+  const a = Number(amount);
+  if (!Number.isFinite(a) || a <= 0) return 0;
+  return Math.round(a * feeRate(type) / 100 * 100) / 100;
+}
 
 // JSON 로드 헬퍼 — try/catch 반복 제거
 function loadJSON(key, fallback = null) {
@@ -1489,7 +1516,7 @@ function parseTrade(text) {
   const type  = typeStr.includes('매도') ? '매도' : '매수';
   const price = parseFloat(priceStr.replace(/USD\s*/i, '').replace(/,/g, ''));
   const qty   = parseInt(qtyStr.replace(/\D/g, ''));
-  const fee   = feeStr ? (parseFloat(feeStr.replace(/USD\s*/i, '').replace(/,/g, '')) || 0) : 0;
+  const feeParsed = feeStr ? (parseFloat(feeStr.replace(/USD\s*/i, '').replace(/,/g, '')) || 0) : 0;
 
   // 체결금액: 명시 값 우선, 없으면 단가×수량 자동계산
   let amount;
@@ -1511,17 +1538,20 @@ function parseTrade(text) {
   }
 
   if (isNaN(price) || isNaN(qty) || isNaN(amount)) return null;
-  return { type, price, qty, amount, fee, date };
+  // 문자에 제비용이 있으면 그 값 우선, 없으면 수수료율로 자동계산
+  const feeAuto = !feeStr;
+  const fee = feeAuto ? calcFee(type, amount) : feeParsed;
+  return { type, price, qty, amount, fee, date, feeAuto };
 }
 
 let pendingTrade = null;
 let manualTradeType = '매수';
 
 // 미리보기 제비용 입력행 (카톡/수동 공용) — 변경 시 pendingTrade.fee 갱신
-function tradeFeeRowHtml(fee) {
+function tradeFeeRowHtml(fee, note) {
   const v = Number.isFinite(+fee) && +fee >= 0 ? +fee : 0;
   return `<div class="preview-row" style="align-items:center;">
-        <span class="c-muted">제비용 (USD)<br><span style="font-size:11px;">문자에 없으면 직접 입력</span></span>
+        <span class="c-muted">제비용 (USD)<br><span id="pending_fee_note" style="font-size:11px;">${note || '문자에 없으면 직접 입력'}</span></span>
         <input type="number" id="pending_fee" class="manual-input" style="width:110px; text-align:right;" placeholder="0.00" inputmode="decimal" step="0.01" min="0" value="${v}" oninput="setPendingTradeFee(this.value)">
       </div>`;
 }
@@ -1529,12 +1559,26 @@ function setPendingTradeFee(val) {
   if (!pendingTrade) return;
   const f = parseFloat(val);
   pendingTrade.fee = (Number.isFinite(f) && f >= 0) ? f : 0;
+  const n = document.getElementById('pending_fee_note');
+  if (n) n.textContent = '직접 입력';
 }
 
 function setManualType(type) {
   manualTradeType = type;
   document.getElementById('manualTypeBuyBtn').className  = 'trade-type-btn ' + (type === '매수' ? 'trade-type-buy'  : 'trade-type-off');
   document.getElementById('manualTypeSellBtn').className = 'trade-type-btn ' + (type === '매도' ? 'trade-type-sell' : 'trade-type-off');
+  autoManualFee();
+}
+
+// 수동 입력 제비용: 사용자가 직접 고치기 전까지 체결금액 × 수수료율로 자동 채움
+let manualFeeDirty = false;
+function markManualFeeDirty() { manualFeeDirty = true; }
+function autoManualFee() {
+  if (manualFeeDirty) return;
+  const feeEl = document.getElementById('manual_fee');
+  if (!feeEl) return;
+  const amount = parseFloat(document.getElementById('manual_amount').value) || 0;
+  feeEl.value = amount > 0 ? calcFee(manualTradeType, amount) : 0;
 }
 
 function calcManualAmount() {
@@ -1542,6 +1586,7 @@ function calcManualAmount() {
   const qty   = parseInt(document.getElementById('manual_qty').value)    || 0;
   if (price > 0 && qty > 0)
     document.getElementById('manual_amount').value = (price * qty).toFixed(2);
+  autoManualFee();
 }
 
 function submitManualTrade() {
@@ -1598,7 +1643,7 @@ function previewTrade() {
       <div class="preview-row"><span class="c-muted">체결단가</span><span>$${t.price.toFixed(4)}</span></div>
       <div class="preview-row"><span class="c-muted">체결수량</span><span>${t.qty}주</span></div>
       <div class="preview-row"><span class="c-muted">체결금액</span><span>${fmtAmt(t.amount)}</span></div>
-      ${tradeFeeRowHtml(t.fee)}
+      ${tradeFeeRowHtml(t.fee, t.feeAuto ? `자동 (수수료율 ${feeRate(t.type)}%)` : '문자 값')}
       <div style="margin-top:12px; display:flex; gap:8px;">
         <button onclick="confirmTrade()" class="btn" style="flex:1; padding:11px; font-size:14px;">확인 저장</button>
         <button onclick="cancelTrade()" class="btn btn-danger" style="flex:0 0 80px; padding:11px; font-size:14px;">취소</button>
@@ -1649,6 +1694,7 @@ function confirmTrade() {
     const el = document.getElementById(id); if (el) el.value = '';
   });
   const mfee = document.getElementById('manual_fee'); if (mfee) mfee.value = '0';
+  manualFeeDirty = false;
 
   autoGistPush();
   calculateAndRender();
@@ -2617,6 +2663,8 @@ function openSettings() {
   document.getElementById('edit_shares').value  = loadNum(KEYS.shares) || '';
   document.getElementById('edit_seed').value    = loadNum(KEYS.seed) || '';
   document.getElementById('adj_amount').value   = '';
+  document.getElementById('edit_feeBuy').value  = feeRate('매수');
+  document.getElementById('edit_feeSell').value = feeRate('매도');
   document.getElementById('edit_pat').value     = load(KEYS.githubPat) || '';
   document.getElementById('edit_gistId').value  = load(KEYS.gistId) || '';
   document.getElementById('syncStatus').textContent = '';
@@ -2647,12 +2695,16 @@ function saveSettings() {
   const pool   = parseFloat(document.getElementById('edit_pool').value);
   const shares = parseInt(document.getElementById('edit_shares').value);
   const seed   = parseFloat(document.getElementById('edit_seed').value);
+  const feeBuy  = parseFloat(document.getElementById('edit_feeBuy').value);
+  const feeSell = parseFloat(document.getElementById('edit_feeSell').value);
 
   if (isNaN(v1) || v1 <= 0)      { alert('V1 값을 올바르게 입력하세요.');   return; }
   if (!g || g <= 0)               { alert('G값을 올바르게 입력하세요.');     return; }
   if (isNaN(pool) || pool < 0)    { alert('Pool 값을 올바르게 입력하세요.'); return; }
   if (isNaN(shares) || shares < 0){ alert('보유 주식수를 올바르게 입력하세요.'); return; }
   if (!seed || seed <= 0)         { alert('시드 값을 올바르게 입력하세요.'); return; }
+  if (!Number.isFinite(feeBuy) || feeBuy < 0)   { alert('매수 수수료율을 올바르게 입력하세요.'); return; }
+  if (!Number.isFinite(feeSell) || feeSell < 0) { alert('매도 수수료율을 올바르게 입력하세요.'); return; }
 
   const poolChanged = pool !== loadNum(KEYS.pool);
 
@@ -2661,6 +2713,8 @@ function saveSettings() {
   save(KEYS.pool,   pool);
   save(KEYS.shares, shares);
   save(KEYS.seed,   seed);
+  save(KEYS.feeRateBuy,  feeBuy);
+  save(KEYS.feeRateSell, feeSell);
 
   if (poolChanged) save(KEYS.cycleStartPool, pool);
 
@@ -3087,7 +3141,7 @@ function renderVrPending() {
       </div>
       <div style="margin-bottom:10px;">
         <div style="font-size:12px; color:#e2e8f0; margin-bottom:2px;">제비용 (USD)</div>
-        <input type="number" id="vrFee_${t.id}" class="manual-input" placeholder="0.00" inputmode="decimal" step="0.01" min="0" value="${Number.isFinite(+t.fee) && +t.fee >= 0 ? +t.fee : 0}" oninput="setVrPendingFee('${t.id}', this.value)">
+        <input type="number" id="vrFee_${t.id}" class="manual-input" placeholder="0.00" inputmode="decimal" step="0.01" min="0" value="${vrPendingFeeDefault(t)}" oninput="setVrPendingFee('${t.id}', this.value)">
       </div>
       <div style="display:flex; gap:6px;">
         <button onclick="ignoreVrPending('${t.id}')" style="flex:1; padding:9px; background:#1e293b; border:1px solid #334155; border-radius:7px; color:#f1f5f9; font-size:13px; cursor:pointer;">무시</button>
@@ -3096,25 +3150,34 @@ function renderVrPending() {
     </div>`).join('');
 }
 
+// 대기 카드 제비용 기본값: 직접 고친 값 > 문자/알림의 값(>0) > 수수료율 자동계산
+function vrPendingFeeDefault(t) {
+  const f = +t.fee;
+  if (t.feeEdited) return (Number.isFinite(f) && f >= 0) ? f : 0;
+  return (Number.isFinite(f) && f > 0) ? f : calcFee(t.type, t.amount);
+}
+
 // 제비용 입력값 → 대기 항목에 즉시 반영 (재렌더 시에도 유지)
 function setVrPendingFee(id, val) {
   const t = vrPending.find(x => x.id === id);
   if (!t) return;
   const f = parseFloat(val);
   t.fee = (Number.isFinite(f) && f >= 0) ? f : 0;
+  t.feeEdited = true;
 }
 
 async function confirmVrPending(id) {
   const idx = vrPending.findIndex(x => x.id === id);
   if (idx === -1) return;
   const t = vrPending[idx];
-  // 입력창 값 우선, 유효하지 않으면 기존 t.fee
+  // 입력창 값 우선, 유효하지 않으면 카드 기본값(직접 수정값/기존값/자동계산)
   const feeEl = document.getElementById('vrFee_' + id);
+  let fee = vrPendingFeeDefault(t);
   if (feeEl) {
     const f = parseFloat(feeEl.value);
-    if (Number.isFinite(f) && f >= 0) t.fee = f;
+    if (Number.isFinite(f) && f >= 0) fee = f;
   }
-  const fee = t.fee || 0;
+  t.fee = fee;
 
   const shares    = loadNum(KEYS.shares);
   const pool      = loadNum(KEYS.pool);
