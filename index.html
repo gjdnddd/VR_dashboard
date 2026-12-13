@@ -1517,6 +1517,20 @@ function parseTrade(text) {
 let pendingTrade = null;
 let manualTradeType = '매수';
 
+// 미리보기 제비용 입력행 (카톡/수동 공용) — 변경 시 pendingTrade.fee 갱신
+function tradeFeeRowHtml(fee) {
+  const v = Number.isFinite(+fee) && +fee >= 0 ? +fee : 0;
+  return `<div class="preview-row" style="align-items:center;">
+        <span class="c-muted">제비용 (USD)<br><span style="font-size:11px;">문자에 없으면 직접 입력</span></span>
+        <input type="number" id="pending_fee" class="manual-input" style="width:110px; text-align:right;" placeholder="0.00" inputmode="decimal" step="0.01" min="0" value="${v}" oninput="setPendingTradeFee(this.value)">
+      </div>`;
+}
+function setPendingTradeFee(val) {
+  if (!pendingTrade) return;
+  const f = parseFloat(val);
+  pendingTrade.fee = (Number.isFinite(f) && f >= 0) ? f : 0;
+}
+
 function setManualType(type) {
   manualTradeType = type;
   document.getElementById('manualTypeBuyBtn').className  = 'trade-type-btn ' + (type === '매수' ? 'trade-type-buy'  : 'trade-type-off');
@@ -1553,7 +1567,7 @@ function submitManualTrade() {
       <div class="preview-row"><span class="c-muted">체결단가</span><span>$${price.toFixed(4)}</span></div>
       <div class="preview-row"><span class="c-muted">체결수량</span><span>${qty}주</span></div>
       <div class="preview-row"><span class="c-muted">체결금액</span><span>${fmtAmt(amount)}</span></div>
-      ${fee > 0 ? `<div class="preview-row"><span class="c-muted">제비용</span><span class="c-yellow">${fmtAmt(fee)}</span></div>` : ''}
+      ${tradeFeeRowHtml(fee)}
       <div style="margin-top:12px; display:flex; gap:8px;">
         <button onclick="confirmTrade()" class="btn" style="flex:1; padding:11px; font-size:14px;">확인 저장</button>
         <button onclick="cancelTrade()" class="btn btn-danger" style="flex:0 0 80px; padding:11px; font-size:14px;">취소</button>
@@ -1584,7 +1598,7 @@ function previewTrade() {
       <div class="preview-row"><span class="c-muted">체결단가</span><span>$${t.price.toFixed(4)}</span></div>
       <div class="preview-row"><span class="c-muted">체결수량</span><span>${t.qty}주</span></div>
       <div class="preview-row"><span class="c-muted">체결금액</span><span>${fmtAmt(t.amount)}</span></div>
-      ${t.fee > 0 ? `<div class="preview-row"><span class="c-muted">제비용</span><span class="c-yellow">${fmtAmt(t.fee)}</span></div>` : ''}
+      ${tradeFeeRowHtml(t.fee)}
       <div style="margin-top:12px; display:flex; gap:8px;">
         <button onclick="confirmTrade()" class="btn" style="flex:1; padding:11px; font-size:14px;">확인 저장</button>
         <button onclick="cancelTrade()" class="btn btn-danger" style="flex:0 0 80px; padding:11px; font-size:14px;">취소</button>
@@ -3071,6 +3085,10 @@ function renderVrPending() {
         <div style="font-size:12px;"><div style="color:#e2e8f0; margin-bottom:2px;">수량</div><div style="color:#e2e8f0;">${t.qty}주</div></div>
         <div style="font-size:12px;"><div style="color:#e2e8f0; margin-bottom:2px;">금액</div><div style="color:#e2e8f0;">$${(t.amount||0).toFixed(2)}</div></div>
       </div>
+      <div style="margin-bottom:10px;">
+        <div style="font-size:12px; color:#e2e8f0; margin-bottom:2px;">제비용 (USD)</div>
+        <input type="number" id="vrFee_${t.id}" class="manual-input" placeholder="0.00" inputmode="decimal" step="0.01" min="0" value="${Number.isFinite(+t.fee) && +t.fee >= 0 ? +t.fee : 0}" oninput="setVrPendingFee('${t.id}', this.value)">
+      </div>
       <div style="display:flex; gap:6px;">
         <button onclick="ignoreVrPending('${t.id}')" style="flex:1; padding:9px; background:#1e293b; border:1px solid #334155; border-radius:7px; color:#f1f5f9; font-size:13px; cursor:pointer;">무시</button>
         <button onclick="confirmVrPending('${t.id}')" style="flex:2; padding:9px; background:#3730a3; border:none; border-radius:7px; color:#c7d2fe; font-size:13px; font-weight:600; cursor:pointer;">VR에 반영</button>
@@ -3078,20 +3096,34 @@ function renderVrPending() {
     </div>`).join('');
 }
 
+// 제비용 입력값 → 대기 항목에 즉시 반영 (재렌더 시에도 유지)
+function setVrPendingFee(id, val) {
+  const t = vrPending.find(x => x.id === id);
+  if (!t) return;
+  const f = parseFloat(val);
+  t.fee = (Number.isFinite(f) && f >= 0) ? f : 0;
+}
+
 async function confirmVrPending(id) {
   const idx = vrPending.findIndex(x => x.id === id);
   if (idx === -1) return;
   const t = vrPending[idx];
+  // 입력창 값 우선, 유효하지 않으면 기존 t.fee
+  const feeEl = document.getElementById('vrFee_' + id);
+  if (feeEl) {
+    const f = parseFloat(feeEl.value);
+    if (Number.isFinite(f) && f >= 0) t.fee = f;
+  }
+  const fee = t.fee || 0;
 
   const shares    = loadNum(KEYS.shares);
   const pool      = loadNum(KEYS.pool);
   const tradeYear = t.year || inferTradeYear(t.date);
   const cycleWeek = cycleWeekOfDate(t.date, tradeYear) ?? activeCycleWeek();
-  if (!confirmBuyLimit(t, cycleWeek, t.fee || 0)) return;   // 취소 시 대기 항목 유지
+  if (!confirmBuyLimit(t, cycleWeek, fee)) return;   // 취소 시 대기 항목 유지
   const v2        = getEffectiveV2();
   const vlow      = v2 * 0.85;
   const vhigh     = v2 * 1.15;
-  const fee       = t.fee || 0;
   const newShares = t.type === '매수' ? shares + t.qty : shares - t.qty;
   const newPool   = t.type === '매수' ? pool - t.amount - fee : pool + t.amount - fee;
   const evalSnap  = t.price * newShares;
